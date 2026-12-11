@@ -226,6 +226,8 @@ type PlaylistRepository interface {
 	FindByPath(ctx context.Context, path string) (*Playlist, error)
 	Tracks(ctx context.Context, playlistId string, refreshSmartPlaylist bool) PlaylistTrackRepository
 	GetPlaylists(ctx context.Context, mediaFileId string) (Playlists, error)
+	// Evaluate refreshes a smart playlist as its owner, ignoring caller visibility and the refresh window.
+	Evaluate(ctx context.Context, id string) error
 }
 
 type PlaylistTrack struct {

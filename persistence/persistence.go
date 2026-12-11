@@ -58,7 +58,7 @@ func newSQLStore(db sqlb.DBTX) *SQLStore {
 	s.genre = sync.OnceValue(func() model.GenreRepository { return newGenreRepository(db) })
 	s.tag = sync.OnceValue(func() model.TagRepository { return newTagRepository(db) })
 	s.playlist = sync.OnceValue(func() model.PlaylistRepository {
-		return newPlaylistRepository(db, s.artwork(), s.artworkQueue())
+		return newPlaylistRepository(db, s.artwork(), s.artworkQueue(), s.user())
 	})
 	s.playQueue = sync.OnceValue(func() model.PlayQueueRepository { return newPlayQueueRepository(db, s.mediaFile()) })
 	s.transcoding = sync.OnceValue(func() model.TranscodingRepository { return newTranscodingRepository(db) })

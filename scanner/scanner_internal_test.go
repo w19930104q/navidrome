@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	ppl "github.com/google/go-pipeline/pkg/pipeline"
+	"github.com/navidrome/navidrome/model"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -94,5 +95,54 @@ var _ = Describe("runPhase", func() {
 		err := runPhase(ctx, phaseNum, phase)()
 		Expect(err).ToNot(HaveOccurred())
 		Expect(counter.Load()).To(Equal(int64(3)))
+	})
+})
+
+type evaluatePlaylistRepo struct {
+	model.PlaylistRepository
+	evaluated []string
+	err       error
+}
+
+func (r *evaluatePlaylistRepo) Evaluate(_ context.Context, id string) error {
+	r.evaluated = append(r.evaluated, id)
+	return r.err
+}
+
+type evaluateDataStore struct {
+	model.DataStore
+	playlist model.PlaylistRepository
+}
+
+func (s *evaluateDataStore) Playlist() model.PlaylistRepository { return s.playlist }
+
+var _ = Describe("runEvaluateSmartPlaylists", func() {
+	var ctx context.Context
+	var repo *evaluatePlaylistRepo
+	var scanner *scannerImpl
+	var state *scanState
+
+	BeforeEach(func() {
+		ctx = GinkgoT().Context()
+		repo = &evaluatePlaylistRepo{}
+		scanner = &scannerImpl{ds: &evaluateDataStore{playlist: repo}}
+		state = &scanState{}
+	})
+
+	It("evaluates queued playlists in a stable order", func() {
+		state.queueSmartPlaylist("p2")
+		state.queueSmartPlaylist("p1")
+		state.queueSmartPlaylist("p1")
+
+		Expect(scanner.runEvaluateSmartPlaylists(ctx, state)()).To(Succeed())
+		Expect(repo.evaluated).To(Equal([]string{"p1", "p2"}))
+	})
+
+	It("continues the scan when one evaluation fails", func() {
+		repo.err = errors.New("evaluation failed")
+		state.queueSmartPlaylist("p1")
+
+		Expect(scanner.runEvaluateSmartPlaylists(ctx, state)()).To(Succeed())
+		Expect(repo.evaluated).To(Equal([]string{"p1"}))
 	})
 })

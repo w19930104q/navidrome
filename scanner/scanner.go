@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,6 +38,32 @@ type scanState struct {
 	totalLibraryCount int              // Total number of libraries (unfiltered), for cross-library move detection
 	failedLibs        map[int]bool     // Libraries that could not be scanned in this run
 	partial           bool             // A library resumed an interrupted scan, or ran a full PID rescan in a quick scan
+
+	smartPlaylistsMu sync.Mutex
+	smartPlaylists   map[string]struct{}
+}
+
+func (s *scanState) queueSmartPlaylist(id string) {
+	if id == "" {
+		return
+	}
+	s.smartPlaylistsMu.Lock()
+	defer s.smartPlaylistsMu.Unlock()
+	if s.smartPlaylists == nil {
+		s.smartPlaylists = make(map[string]struct{})
+	}
+	s.smartPlaylists[id] = struct{}{}
+}
+
+func (s *scanState) smartPlaylistsToEvaluate() []string {
+	s.smartPlaylistsMu.Lock()
+	defer s.smartPlaylistsMu.Unlock()
+	ids := make([]string, 0, len(s.smartPlaylists))
+	for id := range s.smartPlaylists {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 func (s *scanState) sendProgress(info *ProgressInfo) {
@@ -208,6 +235,9 @@ func (s *scannerImpl) scanFolders(ctx context.Context, fullScan bool, targets []
 
 		// Update last_scan_at for the scanned libraries
 		s.runUpdateLibraries(ctx, &state),
+
+		// Evaluate newly imported or changed smart playlists last, after the library state is final.
+		s.runEvaluateSmartPlaylists(ctx, &state),
 	)
 	if err != nil {
 		log.Error(ctx, "Scanner: Finished with error", "duration", time.Since(startTime), err)
@@ -395,6 +425,22 @@ func (s *scannerImpl) runUpdateLibraries(ctx context.Context, state *scanState) 
 			log.Debug(ctx, "Scanner: Updated libraries after scan", "elapsed", time.Since(start), "numLibraries", len(state.libraries))
 			return nil
 		}, "scanner: update libraries")
+	}
+}
+
+// runEvaluateSmartPlaylists evaluates playlists queued by phase 4 after all scan data is committed.
+// Evaluation errors are logged and do not fail the scan; opening the playlist later still refreshes it.
+func (s *scannerImpl) runEvaluateSmartPlaylists(ctx context.Context, state *scanState) func() error {
+	return func() error {
+		for _, id := range state.smartPlaylistsToEvaluate() {
+			start := time.Now()
+			if err := s.ds.Playlist().Evaluate(ctx, id); err != nil {
+				log.Warn(ctx, "Scanner: Could not evaluate smart playlist", "id", id, err)
+				continue
+			}
+			log.Debug(ctx, "Scanner: Evaluated smart playlist", "id", id, "elapsed", time.Since(start))
+		}
+		return nil
 	}
 }
 

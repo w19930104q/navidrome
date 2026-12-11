@@ -2,15 +2,38 @@ package persistence
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"time"
 
 	. "github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
+	"github.com/navidrome/navidrome/model/request"
 	"github.com/navidrome/navidrome/utils/slice"
 	"golang.org/x/text/unicode/norm"
 )
+
+// Evaluate refreshes a smart playlist as its owner. Scanner calls it after a scan so new and
+// changed playlists are populated without waiting for a client to open them.
+func (r *playlistRepository) Evaluate(ctx context.Context, id string) error {
+	res, err := r.queryOne[dbPlaylist](ctx, r.selectPlaylist(ctx).Where(Eq{"playlist.id": id}))
+	if err != nil {
+		return err
+	}
+	pls := res.Playlist
+	ownerCtx, err := r.ownerContext(ctx, pls.OwnerID)
+	if err != nil {
+		return err
+	}
+	// The scan explicitly asks for evaluation; the TTL gate governs ordinary reads.
+	pls.EvaluatedAt = nil
+	if !r.refreshSmartPlaylist(ownerCtx, &pls) {
+		return fmt.Errorf("evaluating smart playlist %s", id)
+	}
+	return nil
+}
 
 // PlaylistRepository methods to handle smart playlists, which are defined by criteria and automatically populated
 // based on their rules. The main method is refreshSmartPlaylist, which evaluates the criteria and updates the playlist
@@ -40,12 +63,6 @@ func (r *playlistRepository) refreshSmartPlaylistTree(ctx context.Context, pls *
 	log.Debug(ctx, "Refreshing smart playlist", "playlist", pls.Name, "id", pls.ID)
 	start := time.Now()
 
-	del := Delete("playlist_tracks").Where(Eq{"playlist_id": pls.ID})
-	if _, err := r.executeSQL(ctx, del); err != nil {
-		log.Error(ctx, "Error deleting old smart playlist tracks", "playlist", pls.Name, "id", pls.ID, err)
-		return false
-	}
-
 	rulesSQL := newSmartPlaylistCriteria(*pls.NormalizedRules(), withSmartPlaylistOwner(*usr))
 
 	if !r.refreshChildPlaylists(ctx, pls, rulesSQL, visited) {
@@ -56,35 +73,74 @@ func (r *playlistRepository) refreshSmartPlaylistTree(ctx context.Context, pls *
 		return false
 	}
 
-	sq := r.buildSmartPlaylistQuery(ctx, pls, rulesSQL, usr.ID)
-	sq, err := r.addCriteria(sq, rulesSQL)
+	sq, err := r.addCriteria(r.buildSmartPlaylistQuery(ctx, rulesSQL, usr.ID), rulesSQL)
 	if err != nil {
 		log.Error(ctx, "Error building smart playlist criteria", "playlist", pls.Name, "id", pls.ID, err)
 		return false
 	}
 
-	insSql := Insert("playlist_tracks").Columns("id", "playlist_id", "media_file_id").Select(sq)
-	if _, err = r.executeSQL(ctx, insSql); err != nil {
+	// Evaluate the rules as a read before taking the write transaction. WAL lets readers use the
+	// old snapshot while this query runs, and the replacement below holds the write lock briefly.
+	ids, err := sq.Column[string](ctx, r.db)
+	if err != nil {
+		log.Error(ctx, "Error evaluating smart playlist criteria", "playlist", pls.Name, "id", pls.ID, err)
+		return false
+	}
+
+	err = InTx(ctx, r.db, func(tx DBTX) error {
+		return r.replaceSmartPlaylistTracks(ctx, tx, pls, ids)
+	})
+	if err != nil {
 		log.Error(ctx, "Error refreshing smart playlist tracks", "playlist", pls.Name, "id", pls.ID, err)
 		return false
 	}
 
-	if err = r.refreshCounters(ctx, pls); err != nil {
-		log.Error(ctx, "Error updating smart playlist stats", "playlist", pls.Name, "id", pls.ID, err)
-		return false
-	}
-
-	// Reuse the stamp refreshCounters just wrote, so evaluated_at and updated_at agree
-	now := pls.UpdatedAt
-	updSql := Update(r.tableName).Set("evaluated_at", now).Where(Eq{"id": pls.ID})
-	if _, err = r.executeSQL(ctx, updSql); err != nil {
-		log.Error(ctx, "Error updating smart playlist", "playlist", pls.Name, "id", pls.ID, err)
-		return false
-	}
-	pls.EvaluatedAt = &now
-
 	log.Debug(ctx, "Refreshed playlist", "playlist", pls.Name, "id", pls.ID, "numTracks", pls.SongCount, "elapsed", time.Since(start))
 	return true
+}
+
+// replaceSmartPlaylistTracks atomically replaces the stored snapshot with the ordered ids produced
+// by the criteria query. The JSON array preserves query order and json_each supplies 1-based positions.
+func (r *playlistRepository) replaceSmartPlaylistTracks(ctx context.Context, db DBTX, pls *model.Playlist, ids []string) error {
+	if _, err := ExecWith(ctx, db, Delete("playlist_tracks").Where(Eq{"playlist_id": pls.ID})); err != nil {
+		return err
+	}
+	if len(ids) > 0 {
+		idsJSON, err := json.Marshal(ids)
+		if err != nil {
+			return err
+		}
+		insert := Expr(
+			"INSERT INTO playlist_tracks (id, playlist_id, media_file_id) SELECT key + 1, ?, value FROM json_each(?)",
+			pls.ID, string(idsJSON),
+		)
+		if _, err := ExecWith(ctx, db, insert); err != nil {
+			return err
+		}
+	}
+	if err := refreshPlaylistCounters(ctx, db, pls); err != nil {
+		return err
+	}
+	// Reuse the stamp refreshCounters just wrote, so evaluated_at and updated_at agree.
+	now := pls.UpdatedAt
+	if _, err := ExecWith(ctx, db, Update(r.tableName).Set("evaluated_at", now).Where(Eq{"id": pls.ID})); err != nil {
+		return err
+	}
+	pls.EvaluatedAt = &now
+	return nil
+}
+
+// ownerContext scopes evaluation to the playlist owner so library access and annotations match
+// the rules even when the scan or another user starts the refresh.
+func (r *playlistRepository) ownerContext(ctx context.Context, userID string) (context.Context, error) {
+	owner, err := r.user.Get(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("loading playlist owner %q: %w", userID, err)
+	}
+	if owner == nil {
+		return nil, fmt.Errorf("playlist owner %q not found", userID)
+	}
+	return request.WithUser(ctx, *owner), nil
 }
 
 // shouldRefreshSmartPlaylist determines if a smart playlist needs to be refreshed based on its type, last evaluated
@@ -177,14 +233,10 @@ func (r *playlistRepository) resolvePercentageLimit(ctx context.Context, pls *mo
 	return nil
 }
 
-// buildSmartPlaylistQuery constructs the SQL query to select media files matching the smart playlist criteria,
-// including the joins its fields require and library filtering.
-func (r *playlistRepository) buildSmartPlaylistQuery(ctx context.Context, pls *model.Playlist, rulesSQL smartPlaylistCriteria, userID string) SelectBuilder {
-	orderBy := rulesSQL.orderBy()
-	sq := Select("row_number() over (order by "+orderBy+") as id").
-		ColumnExpr("? as playlist_id", pls.ID).
-		Columns("media_file.id as media_file_id").
-		From("media_file")
+// buildSmartPlaylistQuery constructs the ordered id query for the criteria, including the joins
+// its fields require and library filtering. addCriteria applies WHERE, LIMIT/OFFSET and ORDER BY.
+func (r *playlistRepository) buildSmartPlaylistQuery(ctx context.Context, rulesSQL smartPlaylistCriteria, userID string) SelectBuilder {
+	sq := Select("media_file.id").From("media_file")
 	sq = rulesSQL.applyRequiredJoins(sq, userID)
 	sq = r.applyLibraryFilter(ctx, sq, "media_file")
 	return sq

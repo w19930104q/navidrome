@@ -22,6 +22,7 @@ type playlistRepository struct {
 	tracks       sqlRepository
 	artwork      model.ArtworkRepository
 	artworkQueue model.ArtworkQueueRepository
+	user         model.UserRepository
 }
 
 type dbPlaylist struct {
@@ -55,7 +56,7 @@ func (p dbPlaylist) PostValues(args map[SQL]any) error {
 	return nil
 }
 
-func newPlaylistRepository(db DBTX, artwork model.ArtworkRepository, artworkQueue model.ArtworkQueueRepository) model.PlaylistRepository {
+func newPlaylistRepository(db DBTX, artwork model.ArtworkRepository, artworkQueue model.ArtworkQueueRepository, user model.UserRepository) model.PlaylistRepository {
 	r := newRepository[model.Playlist](db, "playlist", tableConfig{
 		filters: map[string]filterFunc{
 			"id":      idFilter("playlist"),
@@ -88,7 +89,7 @@ func newPlaylistRepository(db DBTX, artwork model.ArtworkRepository, artworkQueu
 		},
 		sortTable: "f",
 	})
-	return &playlistRepository{r, annotations{r}, tracks, artwork, artworkQueue}
+	return &playlistRepository{r, annotations{r}, tracks, artwork, artworkQueue, user}
 }
 
 var playlistFilter = textFilter(func(_ SQL, value string) Sqlizer {
@@ -329,6 +330,10 @@ func (r *playlistRepository) keepAccessible(ctx context.Context, mediaFileIds []
 
 // refreshCounters updates total playlist duration, size and count
 func (r *playlistRepository) refreshCounters(ctx context.Context, pls *model.Playlist) error {
+	return refreshPlaylistCounters(ctx, r.db, pls)
+}
+
+func refreshPlaylistCounters(ctx context.Context, db DBTX, pls *model.Playlist) error {
 	statsSql := Select(
 		"coalesce(sum(duration), 0) as duration",
 		"coalesce(sum(size), 0) as size",
@@ -337,7 +342,7 @@ func (r *playlistRepository) refreshCounters(ctx context.Context, pls *model.Pla
 		From("media_file").
 		Join("playlist_tracks f on f.media_file_id = media_file.id").
 		Where(Eq{"playlist_id": pls.ID})
-	res, err := r.queryOne[struct{ Duration, Size, Count float32 }](ctx, statsSql)
+	res, err := statsSql.One[struct{ Duration, Size, Count float32 }](ctx, db)
 	if err != nil {
 		return err
 	}
@@ -350,7 +355,7 @@ func (r *playlistRepository) refreshCounters(ctx context.Context, pls *model.Pla
 		Set("song_count", res.Count).
 		Set("updated_at", now).
 		Where(Eq{"id": pls.ID})
-	_, err = r.executeSQL(ctx, upd)
+	_, err = ExecWith(ctx, db, upd)
 	if err != nil {
 		return err
 	}
