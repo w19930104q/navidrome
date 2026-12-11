@@ -3,12 +3,14 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"math"
 	"slices"
 
 	"github.com/deluan/rest"
 	. "github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
+	"github.com/navidrome/navidrome/utils/slice"
 )
 
 type playlistTrackRepository struct {
@@ -140,6 +142,16 @@ func (r *playlistTrackRepository) Add(ctx context.Context, mediaFileIds []string
 		return 0, nil
 	}
 
+	// A retried request must not add the same track twice. Skip ids already in the playlist,
+	// without deduping ids repeated within this request: callers (M3U import) rely on those.
+	mediaFileIds, err := r.skipAlreadyInPlaylist(ctx, mediaFileIds)
+	if err != nil {
+		return 0, err
+	}
+	if len(mediaFileIds) == 0 {
+		return 0, nil
+	}
+
 	// Get next pos (ID) in playlist
 	sq := r.newSelect(ctx).Columns("max(id) as max").Where(Eq{"playlist_id": r.playlistId})
 	last, err := r.queryValue[sql.NullInt32](ctx, sq)
@@ -148,6 +160,28 @@ func (r *playlistTrackRepository) Add(ctx context.Context, mediaFileIds []string
 	}
 
 	return r.playlistRepo.addTracks(ctx, r.playlistId, int(last.Int32+1), mediaFileIds)
+}
+
+// skipAlreadyInPlaylist drops requested ids that already belong to the playlist, preserving both
+// order and ids repeated within the request. Chunked like keepAccessible, which also unbinds
+// callers from SQLite's variable limit.
+func (r *playlistTrackRepository) skipAlreadyInPlaylist(ctx context.Context, mediaFileIds []string) ([]string, error) {
+	existing := make(map[string]struct{})
+	for chunk := range slices.Chunk(slice.Unique(mediaFileIds), 200) {
+		sq := r.newSelect(ctx).Columns("media_file_id").
+			Where(And{Eq{"playlist_id": r.playlistId}, Eq{"media_file_id": chunk}})
+		ids, err := sq.Column[string](ctx, r.db)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			existing[id] = struct{}{}
+		}
+	}
+	return slice.Filter(mediaFileIds, func(id string) bool {
+		_, ok := existing[id]
+		return !ok
+	}), nil
 }
 
 // Insert adds tracks before the 1-based position pos, shifting the following entries down; a
@@ -214,13 +248,85 @@ func (r *playlistTrackRepository) AddDiscs(ctx context.Context, discs []model.Di
 const deleteChunkSize = 200
 
 func (r *playlistTrackRepository) Delete(ctx context.Context, ids ...string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+
+	// Load the numeric positions first: the API speaks playlist_tracks.id, which is text in the
+	// schema, and gaps from earlier deletes make string ordering unreliable.
+	positions, err := r.parsePositions(ctx, ids)
+	if err != nil {
+		return err
+	}
+
 	for chunk := range slices.Chunk(ids, deleteChunkSize) {
 		if err := r.delete(ctx, And{Eq{"playlist_id": r.playlistId}, Eq{"id": chunk}}); err != nil {
 			return err
 		}
 	}
 
-	return r.playlistRepo.renumber(ctx, r.playlistId)
+	return r.closeGaps(ctx, positions)
+}
+
+// parsePositions keeps the positions the caller named that actually exist in the playlist.
+func (r *playlistTrackRepository) parsePositions(ctx context.Context, ids []string) ([]int, error) {
+	positions := make([]int, 0, len(ids))
+	for chunk := range slices.Chunk(ids, deleteChunkSize) {
+		values, err := r.newSelect(ctx).Columns("id").
+			Where(And{Eq{"playlist_id": r.playlistId}, Eq{"id": chunk}}).
+			Column[int](ctx, r.db)
+		if err != nil {
+			return nil, err
+		}
+		positions = append(positions, values...)
+	}
+	slices.Sort(positions)
+	return slices.Compact(positions), nil
+}
+
+// closeGaps shifts every row following a deleted position down by the number of deleted positions
+// before it. It touches only rows after the first gap, unlike renumber which rewrites the whole
+// playlist, so a delete inside a 3000-track playlist stays cheap. Negative ids dodge the unique
+// (playlist_id, id) index during the shift, the same trick Insert and Reorder already rely on.
+func (r *playlistTrackRepository) closeGaps(ctx context.Context, deleted []int) error {
+	if len(deleted) == 0 {
+		return nil
+	}
+
+	// Rows after the last deleted position each move by len(deleted); rows between gaps move by a
+	// running count. Apply the shifts from the end of the list backward so a row never lands on a
+	// position another not-yet-moved row still occupies.
+	for i := range slices.Backward(deleted) {
+		lower := deleted[i] + 1
+		upper := math.MaxInt
+		if i+1 < len(deleted) {
+			upper = deleted[i+1] - 1
+		}
+		if lower > upper {
+			continue
+		}
+		shift := i + 1
+		if upper == math.MaxInt {
+			if _, err := r.executeSQL(ctx, Expr(
+				`UPDATE playlist_tracks SET id = -(id - ?) WHERE playlist_id = ? AND id >= ?`,
+				shift, r.playlistId, lower)); err != nil {
+				return err
+			}
+		} else {
+			if _, err := r.executeSQL(ctx, Expr(
+				`UPDATE playlist_tracks SET id = -(id - ?) WHERE playlist_id = ? AND id >= ? AND id <= ?`,
+				shift, r.playlistId, lower, upper)); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := r.executeSQL(ctx, Expr(
+		`UPDATE playlist_tracks SET id = -id WHERE playlist_id = ? AND id < 0`, r.playlistId)); err != nil {
+		return err
+	}
+
+	r.playlistRepo.enqueueCoverRebuild(ctx, r.playlistId)
+	return r.playlistRepo.refreshCounters(ctx, &model.Playlist{ID: r.playlistId})
 }
 
 // Reorder moves a track from pos to newPos, shifting other tracks accordingly. newPos is clamped

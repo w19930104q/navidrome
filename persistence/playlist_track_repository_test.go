@@ -294,6 +294,48 @@ var _ = Describe("PlaylistTrackRepository", func() {
 
 			Expect(tracks.CountAll(ctx)).To(BeZero())
 		})
+
+		It("closes only the gaps left by scattered deletes and keeps positions 1-based", func() {
+			small := newSQLStore(testDB()).Playlist()
+			pls := model.Playlist{Name: "Scattered Delete", OwnerID: "userid", OwnerName: "userid"}
+			Expect(small.Put(ctx, &pls)).To(Succeed())
+			DeferCleanup(func() { Expect(small.Delete(ctx, pls.ID)).To(Succeed()) })
+			tr := small.Tracks(ctx, pls.ID, false)
+			Expect(tr.Add(ctx, []string{songDayInALife.ID, songRadioactivity.ID, songComeTogether.ID, songAntenna.ID})).To(Equal(4))
+
+			Expect(tr.Delete(ctx, "2", "4")).To(Succeed())
+
+			Expect(storedRows(pls.ID)).To(Equal([]string{
+				"1:" + songDayInALife.ID, "2:" + songComeTogether.ID,
+			}))
+		})
+
+		DescribeTable("renumbers the surviving rows into a contiguous 1-based sequence",
+			func(deletePositions []string, wantMediaIDs ...string) {
+				small := newSQLStore(testDB()).Playlist()
+				pls := model.Playlist{Name: "Gap Delete", OwnerID: "userid", OwnerName: "userid"}
+				Expect(small.Put(ctx, &pls)).To(Succeed())
+				DeferCleanup(func() { Expect(small.Delete(ctx, pls.ID)).To(Succeed()) })
+				tr := small.Tracks(ctx, pls.ID, false)
+				allIDs := []string{songDayInALife.ID, songRadioactivity.ID, songComeTogether.ID, songAntenna.ID}
+				Expect(tr.Add(ctx, allIDs)).To(Equal(4))
+
+				Expect(tr.Delete(ctx, deletePositions...)).To(Succeed())
+
+				wantRows := make([]string, len(wantMediaIDs))
+				for i, id := range wantMediaIDs {
+					wantRows[i] = strconv.Itoa(i+1) + ":" + id
+				}
+				Expect(storedRows(pls.ID)).To(Equal(wantRows))
+			},
+			Entry("first only", []string{"1"}, songRadioactivity.ID, songComeTogether.ID, songAntenna.ID),
+			Entry("middle only", []string{"2"}, songDayInALife.ID, songComeTogether.ID, songAntenna.ID),
+			Entry("last only", []string{"4"}, songDayInALife.ID, songRadioactivity.ID, songComeTogether.ID),
+			Entry("both ends", []string{"1", "4"}, songRadioactivity.ID, songComeTogether.ID),
+			Entry("two in the middle", []string{"2", "3"}, songDayInALife.ID, songAntenna.ID),
+			Entry("nonexistent position changes nothing", []string{"9"},
+				songDayInALife.ID, songRadioactivity.ID, songComeTogether.ID, songAntenna.ID),
+		)
 	})
 
 	Describe("AddArtists", func() {

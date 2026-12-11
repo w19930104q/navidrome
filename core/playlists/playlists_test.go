@@ -244,6 +244,27 @@ var _ = Describe("Playlists", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(storedPlaylist(ctx, ds, "pls-synced").Name).To(Equal("Renamed Synced"))
 		})
+
+		It("adds and removes in one request and keeps counters matching the stored tracks", func() {
+			putPlaylists(ctx, ds,
+				&model.Playlist{ID: "pls-edits", Name: "Edits", OwnerID: "123"},
+			)
+			_, err := ds.Playlist().Tracks(asAdmin(ctx), "pls-edits", false).Add(ctx, songs[:3])
+			Expect(err).ToNot(HaveOccurred())
+
+			// Remove the visible track at index 1 (songs[1]), append songs[3] and songs[4].
+			err = ps.Update(ctx, "pls-edits", nil, nil, nil, []string{songs[3], songs[4]}, []int{1})
+			Expect(err).ToNot(HaveOccurred())
+
+			final := storedPlaylist(ctx, ds, "pls-edits")
+			Expect(trackIDs(final)).To(ConsistOf(songs[0], songs[2], songs[3], songs[4]))
+			Expect(final.SongCount).To(Equal(4))
+			var totalDuration float32
+			for _, t := range final.Tracks {
+				totalDuration += t.Duration
+			}
+			Expect(final.Duration).To(Equal(totalDuration))
+		})
 	})
 
 	Describe("AddTracks", func() {
@@ -262,6 +283,29 @@ var _ = Describe("Playlists", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(count).To(Equal(2))
 			Expect(storedTracks("pls-1")).To(ConsistOf(songs[0], songs[1]))
+		})
+
+		It("does not duplicate a track when the same add is submitted twice", func() {
+			ctx = request.WithUser(ctx, model.User{ID: "user-1", IsAdmin: false})
+			first, err := ps.AddTracks(ctx, "pls-1", []string{songs[0], songs[1]})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(first).To(Equal(2))
+
+			second, err := ps.AddTracks(ctx, "pls-1", []string{songs[0], songs[1]})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(second).To(BeZero())
+			Expect(storedTracks("pls-1")).To(ConsistOf(songs[0], songs[1]))
+		})
+
+		It("keeps a repeated id inside one request while skipping only what is already stored", func() {
+			ctx = request.WithUser(ctx, model.User{ID: "user-1", IsAdmin: false})
+			_, err := ps.AddTracks(ctx, "pls-1", []string{songs[0]})
+			Expect(err).ToNot(HaveOccurred())
+
+			count, err := ps.AddTracks(ctx, "pls-1", []string{songs[0], songs[1], songs[1]})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(count).To(Equal(2))
+			Expect(storedTracks("pls-1")).To(Equal([]string{songs[0], songs[1], songs[1]}))
 		})
 
 		It("allows admin to add tracks to any playlist", func() {
@@ -314,6 +358,16 @@ var _ = Describe("Playlists", func() {
 			err := ps.RemoveTracks(ctx, "pls-1", []string{"1", "2"})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(storedTracks("pls-1")).To(Equal([]string{songs[2]}))
+		})
+
+		It("is a harmless no-op when a retried delete names a position that no longer exists", func() {
+			ctx = request.WithUser(ctx, model.User{ID: "user-1", IsAdmin: false})
+			Expect(ps.RemoveTracks(ctx, "pls-1", []string{"1"})).To(Succeed())
+			Expect(ps.RemoveTracks(ctx, "pls-1", []string{"99"})).To(Succeed())
+
+			final := storedPlaylist(ctx, ds, "pls-1")
+			Expect(trackIDs(final)).To(Equal([]string{songs[1], songs[2]}))
+			Expect(final.SongCount).To(Equal(2))
 		})
 
 		It("denies on smart playlist", func() {

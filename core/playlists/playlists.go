@@ -301,7 +301,15 @@ func (s *playlists) AddTracks(ctx context.Context, playlistID string, ids []stri
 	if _, err := s.checkTracksEditable(ctx, playlistID); err != nil {
 		return 0, err
 	}
-	return s.ds.Playlist().Tracks(ctx, playlistID, false).Add(ctx, ids)
+	var count int
+	// Immediate: Add reads max(id) before inserting, which races under two concurrent writers and
+	// fails on the unique (playlist_id, id) index. Serialize it and keep counters in the same tx.
+	err := s.ds.WithTxImmediate(func(tx model.DataStore) error {
+		var err error
+		count, err = tx.Playlist().Tracks(ctx, playlistID, false).Add(ctx, ids)
+		return err
+	})
+	return count, err
 }
 
 // InsertTracks adds tracks before the 1-based position pos; a position past the end appends.
@@ -324,28 +332,48 @@ func (s *playlists) AddAlbums(ctx context.Context, playlistID string, albumIds [
 	if _, err := s.checkTracksEditable(ctx, playlistID); err != nil {
 		return 0, err
 	}
-	return s.ds.Playlist().Tracks(ctx, playlistID, false).AddAlbums(ctx, albumIds)
+	var count int
+	err := s.ds.WithTxImmediate(func(tx model.DataStore) error {
+		var err error
+		count, err = tx.Playlist().Tracks(ctx, playlistID, false).AddAlbums(ctx, albumIds)
+		return err
+	})
+	return count, err
 }
 
 func (s *playlists) AddArtists(ctx context.Context, playlistID string, artistIds []string) (int, error) {
 	if _, err := s.checkTracksEditable(ctx, playlistID); err != nil {
 		return 0, err
 	}
-	return s.ds.Playlist().Tracks(ctx, playlistID, false).AddArtists(ctx, artistIds)
+	var count int
+	err := s.ds.WithTxImmediate(func(tx model.DataStore) error {
+		var err error
+		count, err = tx.Playlist().Tracks(ctx, playlistID, false).AddArtists(ctx, artistIds)
+		return err
+	})
+	return count, err
 }
 
 func (s *playlists) AddDiscs(ctx context.Context, playlistID string, discs []model.DiscID) (int, error) {
 	if _, err := s.checkTracksEditable(ctx, playlistID); err != nil {
 		return 0, err
 	}
-	return s.ds.Playlist().Tracks(ctx, playlistID, false).AddDiscs(ctx, discs)
+	var count int
+	err := s.ds.WithTxImmediate(func(tx model.DataStore) error {
+		var err error
+		count, err = tx.Playlist().Tracks(ctx, playlistID, false).AddDiscs(ctx, discs)
+		return err
+	})
+	return count, err
 }
 
 func (s *playlists) RemoveTracks(ctx context.Context, playlistID string, trackIds []string) error {
 	if _, err := s.checkTracksEditable(ctx, playlistID); err != nil {
 		return err
 	}
-	return s.ds.WithTx(func(tx model.DataStore) error {
+	// Immediate: a deferred tx whose first statement is a read can fail with SQLITE_BUSY_SNAPSHOT
+	// when another writer commits first, which busy_timeout cannot wait out and the client loses.
+	return s.ds.WithTxImmediate(func(tx model.DataStore) error {
 		return tx.Playlist().Tracks(ctx, playlistID, false).Delete(ctx, trackIds...)
 	})
 }
