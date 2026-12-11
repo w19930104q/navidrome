@@ -107,6 +107,9 @@ func createMediaFileItems(ids []string) []model.MediaFile {
 func extractUserAndClient(ctx context.Context) (model.User, string) {
 	user, _ := request.UserFrom(ctx)
 	client, _ := request.ClientFrom(ctx)
+	if client == "" {
+		client, _ = request.ClientUniqueIdFrom(ctx)
+	}
 	return user, client
 }
 
@@ -267,6 +270,9 @@ func updateQueue(ds model.DataStore) http.HandlerFunc {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+
+		// Every successful partial write changes who last operated on the queue.
+		cols = append(cols, "changed_by")
 
 		// Perform partial update of the specified columns only
 		if err := repo.Store(ctx, pq, cols...); err != nil {

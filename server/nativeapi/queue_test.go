@@ -148,6 +148,23 @@ var _ = Describe("Queue Endpoints", func() {
 			Expect(pq.ChangedBy).To(Equal("TestClient"))
 		})
 
+		It("uses the stable client unique id as the operator when no client name is set", func() {
+			body, err := json.Marshal(updateQueuePayload{
+				Ids:      new([]string{"s1"}),
+				Current:  new(0),
+				Position: new(int64(1)),
+			})
+			Expect(err).ToNot(HaveOccurred())
+			reqCtx := request.WithClientUniqueId(request.WithUser(ctx, user), "device-unique-id")
+			req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/queue", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			saveQueue(ds)(w, req)
+
+			Expect(w.Code).To(Equal(http.StatusNoContent))
+			Expect(stored().ChangedBy).To(Equal("device-unique-id"))
+		})
+
 		It("saves an empty queue", func() {
 			seed(&model.PlayQueue{Items: model.MediaFiles{{ID: "s1"}}})
 			w := serve(saveQueue, updateQueuePayload{Ids: new([]string{}), Current: new(0), Position: new(int64(0))})
@@ -229,13 +246,19 @@ var _ = Describe("Queue Endpoints", func() {
 			Expect(w.Code).To(Equal(http.StatusNoContent))
 		}
 
+		It("does not call Store when the payload has no updatable fields", func() {
+			w := serve(updateQueue, map[string]any{})
+			Expect(w.Code).To(Equal(http.StatusNoContent))
+			Expect(faults.lastCols).To(BeNil())
+		})
+
 		It("updates the queue fields", func() {
 			updateFieldsAsTestClient()
 			Expect(stored().Current).To(Equal(2))
 			Expect(stored().Position).To(Equal(int64(20)))
 		})
 
-		PIt("records the client that updated the queue", func() {
+		It("records the client that updated the queue", func() {
 			updateFieldsAsTestClient()
 			Expect(stored().ChangedBy).To(Equal("TestClient"))
 		})
@@ -245,7 +268,7 @@ var _ = Describe("Queue Endpoints", func() {
 			w := serve(updateQueue, updateQueuePayload{Ids: new([]string{"s1", "s2"})})
 			Expect(w.Code).To(Equal(http.StatusNoContent))
 			Expect(stored().Items).To(HaveLen(2))
-			Expect(faults.lastCols).To(ConsistOf("items"))
+			Expect(faults.lastCols).To(ConsistOf("items", "changed_by"))
 		})
 
 		It("updates only ids when some tracks fail to load", func() {
@@ -255,7 +278,7 @@ var _ = Describe("Queue Endpoints", func() {
 			w := serve(updateQueue, updateQueuePayload{Ids: new([]string{"s1", "s2", "s3", "s4"})})
 			Expect(w.Code).To(Equal(http.StatusNoContent))
 			Expect(stored().Items).To(HaveLen(4))
-			Expect(faults.lastCols).To(ConsistOf("items"))
+			Expect(faults.lastCols).To(ConsistOf("items", "changed_by"))
 		})
 
 		Context("when the stored queue has tracks the user can't see", func() {
@@ -272,7 +295,7 @@ var _ = Describe("Queue Endpoints", func() {
 			It("stores current as the index of the same track in the stored queue", func() {
 				Expect(put(updateQueuePayload{Current: new(1)})).To(Equal(http.StatusNoContent))
 				Expect(stored().Current).To(Equal(3))
-				Expect(faults.lastCols).To(ConsistOf("current"))
+				Expect(faults.lastCols).To(ConsistOf("current", "changed_by"))
 			})
 
 			It("rejects a current that is only valid for the stored queue", func() {
@@ -283,14 +306,14 @@ var _ = Describe("Queue Endpoints", func() {
 				Expect(put(updateQueuePayload{Position: new(int64(30))})).To(Equal(http.StatusNoContent))
 				Expect(stored().Current).To(Equal(3))
 				Expect(stored().Position).To(Equal(int64(30)))
-				Expect(faults.lastCols).To(ConsistOf("current", "position"))
+				Expect(faults.lastCols).To(ConsistOf("current", "position", "changed_by"))
 			})
 
 			It("writes only position when the stored current track is visible", func() {
 				seed(&model.PlayQueue{Current: 1, Position: 45, Items: storedItems})
 				Expect(put(updateQueuePayload{Position: new(int64(30))})).To(Equal(http.StatusNoContent))
 				Expect(stored().Current).To(Equal(1))
-				Expect(faults.lastCols).To(ConsistOf("position"))
+				Expect(faults.lastCols).To(ConsistOf("position", "changed_by"))
 			})
 
 			It("refuses to update current when the tracks fail to load", func() {
@@ -304,7 +327,7 @@ var _ = Describe("Queue Endpoints", func() {
 				Expect(put(updateQueuePayload{Ids: new([]string{"s1", "s2", "s3"})})).To(Equal(http.StatusNoContent))
 				Expect(stored().Current).To(Equal(1))
 				Expect(stored().Position).To(BeZero())
-				Expect(faults.lastCols).To(ConsistOf("items", "current", "position"))
+				Expect(faults.lastCols).To(ConsistOf("items", "current", "position", "changed_by"))
 			})
 
 			It("writes only the current index when the current track is visible and only ids change", func() {
@@ -312,7 +335,7 @@ var _ = Describe("Queue Endpoints", func() {
 				Expect(put(updateQueuePayload{Ids: new([]string{"s1", "s2"})})).To(Equal(http.StatusNoContent))
 				Expect(stored().Current).To(BeZero())
 				Expect(stored().Position).To(Equal(int64(45)))
-				Expect(faults.lastCols).To(ConsistOf("items", "current"))
+				Expect(faults.lastCols).To(ConsistOf("items", "current", "changed_by"))
 			})
 
 			It("uses the position from the request when ids and position change", func() {
@@ -328,7 +351,7 @@ var _ = Describe("Queue Endpoints", func() {
 			Expect(w.Code).To(Equal(http.StatusNoContent))
 			Expect(stored().Items).To(HaveLen(2))
 			Expect(stored().Current).To(Equal(1))
-			Expect(faults.lastCols).To(ConsistOf("items", "current"))
+			Expect(faults.lastCols).To(ConsistOf("items", "current", "changed_by"))
 		})
 
 		It("returns bad request when new ids invalidate current", func() {

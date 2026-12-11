@@ -114,7 +114,7 @@ func (api *Router) SavePlayQueue(r *http.Request) (*responses.Subsonic, error) {
 	p := req.Params(r)
 	ids := p.Strings("id")
 	currentID, _ := p.String("current")
-	position := p.Int64Or("position", 0)
+	position := max(p.Int64Or("position", 0), 0)
 
 	user, _ := request.UserFrom(r.Context())
 	client, _ := request.ClientFrom(r.Context())
@@ -187,7 +187,7 @@ func (api *Router) SavePlayQueueByIndex(r *http.Request) (*responses.Subsonic, e
 	p := req.Params(r)
 	ids := p.Strings("id")
 
-	position := p.Int64Or("position", 0)
+	position := max(p.Int64Or("position", 0), 0)
 
 	var err error
 	var currentIndex int
